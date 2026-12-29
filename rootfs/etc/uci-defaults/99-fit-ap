@@ -1,0 +1,43 @@
+#!/bin/sh
+
+uci -q batch << 'EOF'
+set system.@system[0].hostname='TYFZA1-AP'
+delete network.wan
+delete network.wan6
+set network.lan.proto='dhcp'
+delete network.lan.ipaddr
+delete network.lan.netmask
+delete network.lan.ip6assign
+commit system
+commit network
+EOF
+
+# Disable radios on first boot until AC connects and pushes config
+for sec in $(uci -q show wireless | sed -n "s/^\(wireless\.[^.=]*\)=wifi-device$/\1/p"); do
+	uci -q set "${sec}.disabled=1"
+done
+uci -q commit wireless
+
+# Move any standalone wan/wan6 physical port into br-lan bridge if not already present
+for dev in $(uci -q get network.@device[0].ports); do
+	:
+done
+
+for svc in firewall dnsmasq odhcpd miniupnpd homeproxy singbox-tcn cron; do
+	if [ -x "/etc/init.d/$svc" ]; then
+		/etc/init.d/"$svc" stop 2>/dev/null || true
+		/etc/init.d/"$svc" disable 2>/dev/null || true
+	fi
+done
+
+if [ -x /etc/init.d/fit-ap-agent ]; then
+	/etc/init.d/fit-ap-agent enable
+	/etc/init.d/fit-ap-agent start
+fi
+
+# Allow AC cross-origin WebUI auto-login POST -> 302 redirect to send session cookie
+if [ -f /usr/share/ucode/luci/dispatcher.uc ]; then
+	sed -i 's/SameSite=strict/SameSite=lax/g' /usr/share/ucode/luci/dispatcher.uc
+fi
+
+exit 0

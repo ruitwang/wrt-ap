@@ -1,0 +1,31 @@
+#!/bin/sh
+
+DEVS=""
+for d in lan1 lan2 lan3 lan4; do
+	if [ -d "/sys/class/net/$d" ]; then
+		if command -v ethtool >/dev/null 2>&1; then
+			ethtool -K "$d" gro off >/dev/null 2>&1 || true
+		fi
+		DEVS="${DEVS:+$DEVS, }\"$d\""
+	fi
+done
+
+for p in /sys/class/net/phy*-ap*; do
+	[ -d "$p" ] || continue
+	d=$(basename "$p")
+	DEVS="${DEVS:+$DEVS, }\"$d\""
+done
+
+if command -v nft >/dev/null 2>&1 && [ -n "$DEVS" ]; then
+	nft delete table inet ap_offload >/dev/null 2>&1 || true
+	nft add table inet ap_offload 2>/dev/null || true
+	nft "add flowtable inet ap_offload ft { hook ingress priority 0; devices = { $DEVS }; flags offload; }" 2>/dev/null || true
+fi
+
+for wdir in /sys/kernel/debug/ieee80211/phy*/wfo; do
+	[ -d "$wdir" ] || continue
+	[ -w "$wdir/tx_queue" ] && echo "stage_frames=12 stage_us=200 tx_stop=480 tx_wake=416" > "$wdir/tx_queue" 2>/dev/null || true
+	[ -w "$wdir/amsdu" ] && echo "timeout_us=1200" > "$wdir/amsdu" 2>/dev/null || true
+done
+
+exit 0

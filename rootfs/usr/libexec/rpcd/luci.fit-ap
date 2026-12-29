@@ -1,0 +1,26 @@
+#!/bin/sh
+
+STATUS_JSON="/tmp/fit_ap_status.json"
+AGENT="/usr/libexec/fit-ap-agent"
+
+case "$1" in
+	list)
+		echo '{"get_status":{},"refresh":{}}'
+		;;
+	call)
+		case "$2" in
+			get_status)
+				if [ -f "$STATUS_JSON" ]; then
+					cat "$STATUS_JSON"
+				else
+					/usr/bin/ucode "$AGENT" --once >/dev/null 2>&1 || true
+					[ -f "$STATUS_JSON" ] && cat "$STATUS_JSON" || echo '{"ok":false}'
+				fi
+				;;
+			refresh)
+				/usr/bin/ucode "$AGENT" --once >/dev/null 2>&1 || true
+				[ -f "$STATUS_JSON" ] && cat "$STATUS_JSON" || echo '{"ok":false}'
+				;;
+		esac
+		;;
+esac

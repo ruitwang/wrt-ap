@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$ACTION" in
+	add|register)
+		case "$INTERFACE" in
+			lan*|phy*-ap*)
+				[ -x /usr/libexec/fit-ap-offload ] && /usr/libexec/fit-ap-offload >/dev/null 2>&1 &
+				;;
+		esac
+		;;
+esac

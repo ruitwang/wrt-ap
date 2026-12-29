@@ -1,0 +1,7 @@
+config globals 'global'
+	option enabled '1'
+	option mode 'fit_ap'
+	option ac_host ''
+	option ac_port '80'
+	option discovery '1'
+	option report_interval '10'

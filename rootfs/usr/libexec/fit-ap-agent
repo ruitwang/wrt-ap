@@ -1,0 +1,686 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+
+const STATUS_JSON = '/tmp/fit_ap_status.json';
+const REPORT_TMP = '/tmp/fit_ap_report.json';
+const REV_FILE = '/tmp/fit_ap_rev';
+const SYS_REV_FILE = '/tmp/fit_ap_sys_rev';
+const LED_BAK_FILE = '/etc/fit_ap_led_backup.json';
+const AC_LAST_OK_FILE = '/tmp/fit_ap_ac_last_ok';
+const RADIO_OFF_FILE = '/tmp/fit_ap_radio_off';
+const SCAN_CACHE = '/tmp/fit_ap_scan.json';
+
+function read_cmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all') || '';
+	p.close();
+	return out;
+}
+
+function read_file_trim(path) {
+	if (!fs.stat(path)) return '';
+	return trim(fs.readfile(path) || '');
+}
+
+function sh_quote(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function post_ac(url, payload) {
+	fs.writefile(REPORT_TMP, sprintf('%J', payload));
+	let out = read_cmd(sprintf('uclient-fetch -q -T 5 -O - --post-file=%s %s 2>/dev/null',
+		sh_quote(REPORT_TMP), sh_quote(url)));
+	if (!out || length(out) == 0) return null;
+	try {
+		return json(out);
+	} catch (e) {
+		return null;
+	}
+}
+
+function get_uplink_info(ac_ip) {
+	let brifs = fs.lsdir('/sys/class/net/br-lan/brif') || [];
+	let wired_ports = [];
+	for (let p in brifs) {
+		if (p == '.' || p == '..') continue;
+		if (match(p, /^(phy|wlan|ath|ra|wl)/)) continue;
+		push(wired_ports, p);
+	}
+	let best_port = '';
+	let best_speed = 0;
+	// Try matching gateway/AC MAC via ip neigh + brctl showmacs
+	if (ac_ip && ac_ip != '' && length(wired_ports) > 1) {
+		let neigh = read_cmd(sprintf('ip neigh show %s 2>/dev/null', sh_quote(ac_ip)));
+		let mn = match(neigh, /lladdr\s+([0-9a-fA-F:]{17})/);
+		if (mn) {
+			let gw_mac = lc(mn[1]);
+			let macs_out = read_cmd('brctl showmacs br-lan 2>/dev/null');
+			let port_no = null;
+			for (let ln in split(macs_out, '\n')) {
+				let mm = match(ln, /^\s*(\d+)\s+([0-9a-fA-F:]{17})/);
+				if (mm && lc(mm[2]) == gw_mac) {
+					port_no = int(mm[1]);
+					break;
+				}
+			}
+			if (port_no != null) {
+				for (let p in wired_ports) {
+					let pno = int(read_file_trim('/sys/class/net/br-lan/brif/' + p + '/port_no') || -1);
+					if (pno == port_no) {
+						let sp = int(read_file_trim('/sys/class/net/' + p + '/speed') || 0);
+						return { port: p, speed: sp > 0 ? sp : 0 };
+					}
+				}
+			}
+		}
+	}
+	for (let p in wired_ports) {
+		let car = read_file_trim('/sys/class/net/' + p + '/carrier');
+		if (car != '1') continue;
+		let sp = int(read_file_trim('/sys/class/net/' + p + '/speed') || 0);
+		if (sp > best_speed) {
+			best_speed = sp;
+			best_port = p;
+		}
+	}
+	return { port: best_port, speed: best_speed > 0 ? best_speed : 0 };
+}
+
+function get_busy_pct(ifname) {
+	let out = read_cmd(sprintf('iw dev %s survey dump 2>/dev/null', sh_quote(ifname)));
+	if (!out || out == '') return 0;
+	let in_use = false;
+	let active_ms = 0;
+	let busy_ms = 0;
+	for (let ln in split(out, '\n')) {
+		if (index(ln, 'Survey data from') >= 0) {
+			in_use = false;
+		} else if (index(ln, '[in use]') >= 0) {
+			in_use = true;
+		} else if (in_use) {
+			let ma = match(ln, /channel active time:\s+(\d+)/);
+			if (ma) active_ms = int(ma[1]);
+			let mb = match(ln, /channel busy time:\s+(\d+)/);
+			if (mb) busy_ms = int(mb[1]);
+		}
+	}
+	if (active_ms > 0 && busy_ms >= 0) {
+		let pct = (busy_ms * 100) / active_ms;
+		return pct > 100 ? 100 : int(pct);
+	}
+	return 0;
+}
+
+function get_scan_neighbors(conn, ifname, allow_scan) {
+	let cache = {};
+	if (fs.stat(SCAN_CACHE)) {
+		try { cache = json(fs.readfile(SCAN_CACHE)) || {}; } catch (e) {}
+	}
+	let now = time();
+	let entry = cache[ifname];
+	if (!allow_scan && entry && (now - (entry.ts || 0)) < 180) {
+		return entry.list || [];
+	}
+	if (entry && (now - (entry.ts || 0)) < 60) {
+		return entry.list || [];
+	}
+	let res = conn ? conn.call('iwinfo', 'scan', { device: ifname }) : null;
+	let raw_list = (res && type(res.results) == 'array') ? res.results : [];
+	let out = [];
+	for (let r in raw_list) {
+		if (!r || !r.bssid || !r.channel) continue;
+		push(out, {
+			bssid: lc(r.bssid),
+			ssid: r.ssid || '',
+			channel: int(r.channel),
+			signal: int(r.signal || -95)
+		});
+	}
+	sort(out, function(a, b) { return b.signal - a.signal; });
+	if (length(out) > 20) out = slice(out, 0, 20);
+	cache[ifname] = { ts: now, list: out };
+	fs.writefile(SCAN_CACHE, sprintf('%J', cache));
+	return out;
+}
+
+function sync_wifi_leds(on_2g, on_5g) {
+	let c = uci.cursor();
+	let led_mode = c.get('fit_ap', 'global', 'led_mode') || 'keep';
+	if (led_mode == 'off') return;
+	let leds = fs.lsdir('/sys/class/leds') || [];
+	for (let name in leds) {
+		if (name == '.' || name == '..') continue;
+		let ln = lc(name);
+		if (index(ln, 'wlan') < 0 && index(ln, 'wifi') < 0 && index(ln, 'mt76-phy') < 0) continue;
+		let base = '/sys/class/leds/' + name;
+		let trig_avail = read_file_trim(base + '/trigger');
+		let want_on = false;
+		let trig = 'none';
+		if (index(ln, '2g') >= 0 || index(ln, 'phy0') >= 0) {
+			want_on = !!on_2g;
+		} else if (index(ln, '5g') >= 0 || index(ln, 'phy1') >= 0) {
+			want_on = !!on_5g;
+		} else {
+			want_on = !!(on_2g || on_5g);
+		}
+		if (want_on) {
+			if (fs.stat(base + '/trigger') && trig_avail != '') {
+				try { fs.writefile(base + '/trigger', 'default-on\n'); } catch (e) {}
+			}
+			if (fs.stat(base + '/brightness')) {
+				let mb = read_file_trim(base + '/max_brightness') || '1';
+				try { fs.writefile(base + '/brightness', mb + '\n'); } catch (e) {}
+			}
+		} else {
+			if (fs.stat(base + '/trigger')) {
+				try { fs.writefile(base + '/trigger', 'none\n'); } catch (e) {}
+			}
+			if (fs.stat(base + '/brightness')) {
+				try { fs.writefile(base + '/brightness', '0\n'); } catch (e) {}
+			}
+		}
+	}
+}
+
+function apply_desired_config(desired) {
+	if (!desired || !desired.rev) return false;
+	let cur_rev = read_file_trim(REV_FILE);
+	if (cur_rev == desired.rev) return false;
+
+	let c = uci.cursor();
+	let devs = [];
+	c.foreach('wireless', 'wifi-device', function(s) {
+		push(devs, { name: s['.name'], band: s.band || '' });
+	});
+	if (length(devs) == 0) return false;
+
+	for (let d in devs) {
+		if (desired.country) c.set('wireless', d.name, 'country', desired.country);
+		if (desired.channels && desired.channels[d.band]) {
+			c.set('wireless', d.name, 'channel', '' + desired.channels[d.band]);
+		}
+		if (desired.htmode && desired.htmode[d.band]) {
+			c.set('wireless', d.name, 'htmode', '' + desired.htmode[d.band]);
+		}
+		if (desired.txpower && desired.txpower[d.band]) {
+			c.set('wireless', d.name, 'txpower', '' + desired.txpower[d.band]);
+		}
+		c.set('wireless', d.name, 'disabled', '0');
+	}
+
+	// Replace existing AC-managed or default wifi-iface sections cleanly
+	let old_ifaces = [];
+	c.foreach('wireless', 'wifi-iface', function(s) {
+		push(old_ifaces, s['.name']);
+	});
+	for (let ifn in old_ifaces) {
+		c.delete('wireless', ifn);
+	}
+
+	let idx = 0;
+	for (let ss in (desired.ssids || [])) {
+		if (!ss.ssid) continue;
+		for (let d in devs) {
+			if (ss.band && ss.band != 'all' && ss.band != d.band) continue;
+			idx += 1;
+			let sec = 'ac_wlan_' + idx;
+			c.set('wireless', sec, 'wifi-iface');
+			c.set('wireless', sec, 'device', d.name);
+			c.set('wireless', sec, 'network', 'lan');
+			c.set('wireless', sec, 'mode', 'ap');
+			c.set('wireless', sec, 'ssid', ss.ssid);
+			c.set('wireless', sec, 'encryption', ss.encryption || 'psk2+ccmp');
+			if (ss.encryption != 'none' && ss.key) {
+				c.set('wireless', sec, 'key', ss.key);
+			}
+			c.set('wireless', sec, 'disabled', '0');
+			if (ss.isolate == '1') c.set('wireless', sec, 'isolate', '1');
+			if (desired.ieee80211r) {
+				c.set('wireless', sec, 'ieee80211r', '1');
+				c.set('wireless', sec, 'mobility_domain', desired.mobility_domain || '4f57');
+				c.set('wireless', sec, 'ft_over_ds', '1');
+				c.set('wireless', sec, 'ft_psk_generate_local', '1');
+			}
+			if (desired.ieee80211k) c.set('wireless', sec, 'ieee80211k', '1');
+			if (desired.ieee80211v) {
+				c.set('wireless', sec, 'ieee80211v', '1');
+				c.set('wireless', sec, 'bss_transition', '1');
+			}
+		}
+	}
+
+	c.commit('wireless');
+	read_cmd('wifi reload >/dev/null 2>&1');
+	read_cmd('/usr/libexec/fit-ap-offload >/dev/null 2>&1');
+	let has_2g = false, has_5g = false;
+	for (let ss in (desired.ssids || [])) {
+		if (!ss.ssid) continue;
+		if (!ss.band || ss.band == 'all' || ss.band == '2g') has_2g = true;
+		if (!ss.band || ss.band == 'all' || ss.band == '5g') has_5g = true;
+	}
+	sync_wifi_leds(has_2g, has_5g);
+	fs.writefile(REV_FILE, desired.rev);
+	return true;
+}
+
+function disable_all_radios() {
+	let c = uci.cursor();
+	let changed = false;
+	c.foreach('wireless', 'wifi-device', function(s) {
+		if (s.disabled != '1') {
+			c.set('wireless', s['.name'], 'disabled', '1');
+			changed = true;
+		}
+	});
+	if (changed) {
+		c.commit('wireless');
+		read_cmd('wifi reload >/dev/null 2>&1');
+	}
+	sync_wifi_leds(false, false);
+	if (fs.stat(REV_FILE)) fs.unlink(REV_FILE);
+	fs.writefile(RADIO_OFF_FILE, '1');
+	return changed;
+}
+
+function apply_system_config(sys, ac_ip) {
+	if (!sys || !sys.rev) return false;
+	let key = sys.rev + ':' + (ac_ip || '');
+	if (read_file_trim(SYS_REV_FILE) == key) return false;
+
+	let c = uci.cursor();
+	let sys_changed = false;
+	let ntp_changed = false;
+
+	// 0. Hostname
+	let hostname_changed = false;
+	if (sys.hostname && sys.hostname != '') {
+		c.foreach('system', 'system', function(s) {
+			if (s.hostname != sys.hostname) {
+				c.set('system', s['.name'], 'hostname', sys.hostname);
+				sys_changed = true;
+				hostname_changed = true;
+			}
+		});
+	}
+
+	// 1. Timezone
+	if (sys.timezone && sys.timezone != '') {
+		let tz_map = { 'Asia/Shanghai': '<+08>-8', 'UTC': 'UTC0' };
+		let tz_str = tz_map[sys.timezone] || 'UTC0';
+		c.foreach('system', 'system', function(s) {
+			if (s.zonename != sys.timezone || s.timezone != tz_str) {
+				c.set('system', s['.name'], 'zonename', sys.timezone);
+				c.set('system', s['.name'], 'timezone', tz_str);
+				sys_changed = true;
+			}
+		});
+	}
+
+	// 2. NTP Server
+	if (sys.ntp_mode == 'ac' && ac_ip && ac_ip != '') {
+		c.set('system', 'ntp', 'enabled', '1');
+		c.set('system', 'ntp', 'enable_server', '0');
+		c.set('system', 'ntp', 'server', [ ac_ip ]);
+		ntp_changed = true;
+		sys_changed = true;
+	} else if (sys.ntp_mode == 'custom' && sys.ntp_server && sys.ntp_server != '') {
+		let srvs = [];
+		for (let p in split(sys.ntp_server, /[\s,]+/)) {
+			if (p != '') push(srvs, p);
+		}
+		if (length(srvs) > 0) {
+			c.set('system', 'ntp', 'enabled', '1');
+			c.set('system', 'ntp', 'enable_server', '0');
+			c.set('system', 'ntp', 'server', srvs);
+			ntp_changed = true;
+			sys_changed = true;
+		}
+	}
+
+	// 3. LED Control
+	if (sys.led_mode == 'off' || sys.led_mode == 'on' || sys.led_mode == 'keep') {
+		c.set('fit_ap', 'global', 'led_mode', sys.led_mode);
+		c.commit('fit_ap');
+	}
+	if (sys.led_mode == 'off') {
+		let bak = {};
+		if (fs.stat(LED_BAK_FILE)) {
+			try { bak = json(fs.readfile(LED_BAK_FILE)) || {}; } catch (e) {}
+		}
+		let bak_updated = false;
+		c.foreach('system', 'led', function(s) {
+			if (!bak[s['.name']]) {
+				bak[s['.name']] = {
+					trigger: s.trigger || 'none',
+					default: s['default'] || '0'
+				};
+				bak_updated = true;
+			}
+			c.set('system', s['.name'], 'trigger', 'none');
+			c.set('system', s['.name'], 'default', '0');
+			sys_changed = true;
+		});
+		if (bak_updated) fs.writefile(LED_BAK_FILE, sprintf('%J', bak));
+	} else if (sys.led_mode == 'on') {
+		let bak = {};
+		if (fs.stat(LED_BAK_FILE)) {
+			try { bak = json(fs.readfile(LED_BAK_FILE)) || {}; } catch (e) {}
+		}
+		c.foreach('system', 'led', function(s) {
+			let orig = bak[s['.name']];
+			if (orig) {
+				c.set('system', s['.name'], 'trigger', orig.trigger || 'default-on');
+				c.set('system', s['.name'], 'default', orig['default'] || '1');
+				sys_changed = true;
+			} else if (s.trigger == 'none') {
+				c.set('system', s['.name'], 'trigger', 'default-on');
+				sys_changed = true;
+			}
+		});
+	}
+
+	if (sys_changed) {
+		c.commit('system');
+	}
+	if (hostname_changed && sys.hostname) {
+		read_cmd('/etc/init.d/system reload >/dev/null 2>&1');
+		fs.writefile('/proc/sys/kernel/hostname', sys.hostname + '\n');
+	}
+	if (ntp_changed) {
+		read_cmd('/etc/init.d/sysntpd restart >/dev/null 2>&1');
+	}
+	if (sys.led_mode == 'off') {
+		read_cmd('[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds stop >/dev/null 2>&1');
+		read_cmd('/etc/init.d/led restart >/dev/null 2>&1');
+		read_cmd('for d in /sys/class/leds/*; do [ -e "$d/trigger" ] && echo none > "$d/trigger" 2>/dev/null; [ -e "$d/brightness" ] && echo 0 > "$d/brightness" 2>/dev/null; done');
+	} else if (sys.led_mode == 'on') {
+		read_cmd('/etc/init.d/led restart >/dev/null 2>&1');
+		read_cmd('[ -e /sys/class/leds/LED_PWR_G/brightness ] && echo 1 > /sys/class/leds/LED_PWR_G/brightness 2>/dev/null');
+		if (sys.pon_mode != 'off') {
+			read_cmd('[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds start >/dev/null 2>&1');
+		}
+	}
+
+	// 4. Root Password
+	if (sys.root_password && sys.root_password != '') {
+		let pq = sh_quote(sys.root_password);
+		read_cmd(sprintf('printf "%%s\\n%%s\\n" %s %s | passwd root >/dev/null 2>&1', pq, pq));
+	}
+
+	// 5. SSH (dropbear)
+	if (sys.ssh_mode == 'on') {
+		read_cmd('/etc/init.d/dropbear enable >/dev/null 2>&1; /etc/init.d/dropbear start >/dev/null 2>&1');
+	} else if (sys.ssh_mode == 'off') {
+		read_cmd('/etc/init.d/dropbear stop >/dev/null 2>&1; /etc/init.d/dropbear disable >/dev/null 2>&1');
+	}
+
+	// 6. PON / FTTR control
+	if (sys.pon_mode == 'off') {
+		if (c.get('pon', 'pon')) {
+			c.set('pon', 'pon', 'enabled', '0');
+			c.commit('pon');
+		}
+		read_cmd('[ -x /etc/init.d/pon ] && /etc/init.d/pon stop >/dev/null 2>&1');
+		read_cmd('[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds stop >/dev/null 2>&1 && /etc/init.d/pon-leds disable >/dev/null 2>&1');
+		read_cmd('for n in LED_PON LED_LOS; do [ -e "/sys/class/leds/$n/trigger" ] && echo none > "/sys/class/leds/$n/trigger" 2>/dev/null; [ -e "/sys/class/leds/$n/brightness" ] && echo 0 > "/sys/class/leds/$n/brightness" 2>/dev/null; done');
+		read_cmd('for f in /etc/init.d/*fttr*; do [ -x "$f" ] && "$f" stop >/dev/null 2>&1 && "$f" disable >/dev/null 2>&1; done');
+	} else if (sys.pon_mode == 'on') {
+		if (c.get('pon', 'pon')) {
+			c.set('pon', 'pon', 'enabled', '1');
+			c.commit('pon');
+		}
+		read_cmd('[ -x /etc/init.d/pon ] && /etc/init.d/pon start >/dev/null 2>&1');
+		if (sys.led_mode != 'off') {
+			read_cmd('[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds enable >/dev/null 2>&1 && /etc/init.d/pon-leds start >/dev/null 2>&1');
+		}
+	}
+
+	fs.writefile(SYS_REV_FILE, key);
+	return true;
+}
+
+function run_ac_actions(conn, actions, ac_base_url) {
+	if (type(actions) != 'array') return;
+	for (let act in actions) {
+		if (!act || !act.type) continue;
+		if (act.type == 'wifi_reload') {
+			read_cmd('wifi reload >/dev/null 2>&1');
+			continue;
+		}
+		if (act.type == 'resync') {
+			if (fs.stat(REV_FILE)) fs.unlink(REV_FILE);
+			if (fs.stat(SYS_REV_FILE)) fs.unlink(SYS_REV_FILE);
+			continue;
+		}
+		if (act.type == 'reboot') {
+			read_cmd('(sleep 2; reboot) >/dev/null 2>&1 &');
+			return;
+		}
+		if (act.type == 'sysupgrade' && act.file && ac_base_url) {
+			let fw_tmp = '/tmp/ap_upgrade.bin';
+			if (fs.stat(fw_tmp)) fs.unlink(fw_tmp);
+			let dl_url = ac_base_url + '?action=fw_download&file=' + act.file;
+			read_cmd(sprintf('uclient-fetch -q -T 60 -O %s %s 2>/dev/null', sh_quote(fw_tmp), sh_quote(dl_url)));
+			let fst = fs.stat(fw_tmp);
+			if (!fst || fst.size <= 0) {
+				fs.writefile('/tmp/fit_ap_upgrade_err', 'download failed: ' + dl_url);
+				continue;
+			}
+			if (act.sha256 && act.sha256 != '') {
+				let sum = trim(read_cmd(sprintf('sha256sum %s 2>/dev/null', sh_quote(fw_tmp))));
+				let m = match(sum, /^([0-9a-fA-F]{64})/);
+				if (!m || lc(m[1]) != lc(act.sha256)) {
+					fs.unlink(fw_tmp);
+					fs.writefile('/tmp/fit_ap_upgrade_err', 'sha256 mismatch');
+					continue;
+				}
+			}
+			let t_out = read_cmd(sprintf('sysupgrade -T %s 2>&1; echo RC=$?', sh_quote(fw_tmp)));
+			if (index(t_out, 'RC=0') < 0) {
+				fs.unlink(fw_tmp);
+				fs.writefile('/tmp/fit_ap_upgrade_err', 'sysupgrade -T failed: ' + t_out);
+				continue;
+			}
+			let keep_flag = (act.keep_config == false) ? '-n ' : '';
+			read_cmd(sprintf('(sleep 2; sysupgrade %s%s) >/dev/null 2>&1 &', keep_flag, sh_quote(fw_tmp)));
+			return;
+		}
+		if (!conn || !act.ifname || !act.client) continue;
+		let obj = 'hostapd.' + act.ifname;
+		if (act.type == 'btm' && act.target_bssid) {
+			conn.call(obj, 'wnm_disassoc_imminent', {
+				addr: act.client,
+				duration: 30,
+				neighbors: [ act.target_bssid ],
+				abridged: true
+			});
+		} else if (act.type == 'kick') {
+			conn.call(obj, 'del_client', {
+				addr: act.client,
+				reason: 5,
+				deauth: true,
+				ban_time: 10000
+			});
+		}
+	}
+}
+
+function collect_and_sync() {
+	let c = uci.cursor();
+	let enabled = c.get('fit_ap', 'global', 'enabled') || '1';
+	let ac_host = c.get('fit_ap', 'global', 'ac_host') || '';
+	let ac_port = int(c.get('fit_ap', 'global', 'ac_port') || 80);
+	if (ac_port == 8099) ac_port = 80;
+	let discovery = c.get('fit_ap', 'global', 'discovery') || '1';
+	let interval = int(c.get('fit_ap', 'global', 'report_interval') || 10);
+	if (interval < 5) interval = 5;
+
+	let conn = ubus.connect();
+	let board = conn ? conn.call('system', 'board', {}) : {};
+	let sysinfo = conn ? conn.call('system', 'info', {}) : {};
+	let lan = conn ? conn.call('network.interface.lan', 'status', {}) : {};
+	let devs = conn ? conn.call('iwinfo', 'devices', {}) : {};
+
+	let radios = [];
+	let total_clients = 0;
+	let dev_list = (devs && type(devs.devices) == 'array') ? devs.devices : [];
+	for (let ifname in dev_list) {
+		let info = conn.call('iwinfo', 'info', { device: ifname }) || {};
+		let assoc = conn.call('iwinfo', 'assoclist', { device: ifname }) || {};
+		let clist = (assoc && type(assoc.results) == 'array') ? assoc.results : [];
+		let clients = [];
+		for (let cl in clist) {
+			push(clients, {
+				mac: cl.mac || '',
+				signal: cl.signal || 0,
+				noise: cl.noise || 0,
+				rx_rate: cl.rx ? (cl.rx.rate || 0) : 0,
+				tx_rate: cl.tx ? (cl.tx.rate || 0) : 0,
+				inactive: cl.inactive || 0
+			});
+		}
+		total_clients += length(clients);
+		let busy_pct = get_busy_pct(ifname);
+		let neighbors = get_scan_neighbors(conn, ifname, length(clients) == 0);
+		push(radios, {
+			ifname: ifname,
+			ssid: info.ssid || '-',
+			bssid: info.bssid || '-',
+			mode: info.mode || '-',
+			channel: info.channel || 0,
+			frequency: info.frequency || 0,
+			htmode: info.htmode || '',
+			center_chan1: info.center_chan1 || 0,
+			txpower: info.txpower || 0,
+			noise: info.noise || 0,
+			signal: info.signal || 0,
+			busy_pct: busy_pct,
+			hwmodes: info.hwmodes_text || '',
+			clients_count: length(clients),
+			clients: clients,
+			scan_neighbors: neighbors
+		});
+	}
+
+	let lsmod_out = read_cmd('lsmod 2>/dev/null');
+	let fe_state = read_file_trim('/sys/kernel/debug/4f4300000.ethernet/state');
+	let fe_active = index(fe_state, 'enabled=1') >= 0 && !match(fe_state, /bindings=0(\s|$)/);
+	if (!fe_active && fs.stat('/usr/libexec/fit-ap-offload')) {
+		read_cmd('/usr/libexec/fit-ap-offload >/dev/null 2>&1');
+		fe_state = read_file_trim('/sys/kernel/debug/4f4300000.ethernet/state');
+		fe_active = index(fe_state, 'enabled=1') >= 0 && !match(fe_state, /bindings=0(\s|$)/);
+	}
+	let pe_loaded = index(lsmod_out, 'pe_offload') >= 0 || index(lsmod_out, 'rtl9617c') >= 0 || fs.stat('/sys/module/rtl9617c_pe_offload') != null;
+	let nft_offload = fe_active || index(lsmod_out, 'nft_flow_offload') >= 0 || index(lsmod_out, 'nf_flow_table') >= 0;
+	let wfo_fw = fs.stat('/lib/firmware/rtl9617c') != null || index(lsmod_out, 'wfo') >= 0;
+
+	let lan_ip = (lan && type(lan['ipv4-address']) == 'array' && length(lan['ipv4-address']) > 0)
+		? lan['ipv4-address'][0].address : '-';
+	let gw = '-';
+	if (lan && type(lan.route) == 'array') {
+		for (let rt in lan.route) {
+			if (rt.target == '0.0.0.0' && rt.nexthop) { gw = rt.nexthop; break; }
+		}
+	}
+
+	let ap_mac = read_file_trim('/sys/class/net/br-lan/address') || read_file_trim('/sys/class/net/eth0/address') || 'unknown';
+	let target_ip = ac_host != '' ? ac_host : ((discovery == '1' && gw != '-') ? gw : '');
+	let ac_connected = false;
+	let uplink_info = get_uplink_info(target_ip != '' ? target_ip : gw);
+
+	let rel = (board && board.release) ? board.release : {};
+	let fw_desc = '' + (rel.description || '');
+	let m_ver = match(fw_desc, /(v\d+\.\d+\.\d+)/);
+	let fw_ver = m_ver ? m_ver[1] : (rel.revision || rel.version || '');
+
+	let payload = {
+		mac: ap_mac,
+		hostname: board ? (board.hostname || 'TYFZA1-AP') : 'TYFZA1-AP',
+		model: board ? (board.model || 'TYFZA1-2.5G') : 'TYFZA1-2.5G',
+		board_name: board ? (board.board_name || '') : '',
+		fw_ver: fw_ver,
+		fw_desc: fw_desc,
+		uptime: sysinfo ? (sysinfo.uptime || 0) : 0,
+		lan_ip: lan_ip,
+		gateway: gw,
+		uplink: uplink_info,
+		hw_offload: {
+			pe_offload: pe_loaded,
+			nf_flow_offload: nft_offload,
+			wfo_firmware: wfo_fw
+		},
+		total_clients: total_clients,
+		radios: radios
+	};
+
+	if (enabled == '1' && target_ip != '') {
+		let port_part = (ac_port && ac_port != 80) ? (':' + ac_port) : '';
+		let ac_base = sprintf('http://%s%s/cgi-bin/wrt-ac', target_ip, port_part);
+		let ac_url = ac_base + '?action=report';
+		let resp = post_ac(ac_url, payload);
+		if (resp && resp.ok) {
+			ac_connected = true;
+			fs.writefile(AC_LAST_OK_FILE, '' + time());
+			if (fs.stat(RADIO_OFF_FILE)) {
+				fs.unlink(RADIO_OFF_FILE);
+				if (fs.stat(REV_FILE)) fs.unlink(REV_FILE);
+			}
+			if (resp.actions) {
+				run_ac_actions(conn, resp.actions, ac_base);
+			}
+			if (resp.desired) {
+				apply_desired_config(resp.desired);
+				if (resp.desired.system) {
+					apply_system_config(resp.desired.system, target_ip);
+				}
+			} else {
+				// Connected to AC but not yet adopted / no desired config: keep radios off
+				disable_all_radios();
+			}
+		}
+	}
+
+	if (enabled == '1' && !ac_connected) {
+		let last_ok = int(read_file_trim(AC_LAST_OK_FILE) || 0);
+		if (last_ok == 0 || (time() - last_ok) >= 60) {
+			disable_all_radios();
+		}
+	}
+
+	let st = {
+		ok: true,
+		ts: time(),
+		mode: 'fit_ap',
+		mac: ap_mac,
+		hostname: payload.hostname,
+		model: payload.model,
+		uptime: payload.uptime,
+		lan_ip: lan_ip,
+		gateway: gw,
+		ac_target: target_ip != '' ? (target_ip + ':' + ac_port + (ac_connected ? ' (已连接)' : ' (未响应)')) : '未配置',
+		ac_connected: ac_connected,
+		applied_rev: read_file_trim(REV_FILE),
+		hw_offload: payload.hw_offload,
+		total_clients: total_clients,
+		radios: radios
+	};
+
+	fs.writefile(STATUS_JSON, sprintf('%J', st));
+	if (conn) conn.disconnect();
+	return interval;
+}
+
+if (length(ARGV) > 0 && ARGV[0] == '--once') {
+	collect_and_sync();
+	exit(0);
+}
+
+while (true) {
+	let iv = collect_and_sync();
+	sleep((iv || 10) * 1000);
+}

@@ -1,0 +1,25 @@
+{
+	"luci-app-fit-ap": {
+		"description": "Fit-AP Thin AP Agent Status and AC Configuration",
+		"read": {
+			"ubus": {
+				"luci.fit-ap": [
+					"get_status"
+				]
+			},
+			"uci": [
+				"fit_ap"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.fit-ap": [
+					"refresh"
+				]
+			},
+			"uci": [
+				"fit_ap"
+			]
+		}
+	}
+}

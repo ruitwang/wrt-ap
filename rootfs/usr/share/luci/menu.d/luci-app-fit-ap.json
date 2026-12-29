@@ -1,0 +1,14 @@
+{
+	"admin/services/fit_ap": {
+		"title": "瘦 AP 状态 (Fit-AP)",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "services/fit-ap"
+		},
+		"depends": {
+			"acl": [ "luci-app-fit-ap" ],
+			"uci": { "fit_ap": true }
+		}
+	}
+}
